@@ -8,7 +8,7 @@ import threading
 import logging
 import time
 
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import Qt, QTimer, QObject, pyqtSignal
 from PyQt6.QtWidgets import QApplication
 from PyQt6.QtGui import QFont
 
@@ -22,6 +22,11 @@ from .overlay_window import OverlayWindow
 from .ocr_engine import OCREngine
 
 logger = logging.getLogger(__name__)
+
+
+class HotkeySignal(QObject):
+    """用于跨线程安全投递全局快捷键信号的 QObject"""
+    triggered = pyqtSignal()
 
 
 class InstantTranslateApp:
@@ -71,6 +76,11 @@ class InstantTranslateApp:
 
         # 显示悬浮球
         self.floating_ball.show()
+
+        # 注册全局快捷键 Ctrl+Q → 全屏翻译
+        self._hotkey_signal = HotkeySignal()
+        self._hotkey_signal.triggered.connect(self._start_fullscreen_translate)
+        self._register_hotkey()
 
     def _start_screenshot(self):
         """开始截图选择"""
@@ -162,7 +172,7 @@ class InstantTranslateApp:
         print(f"[全屏翻译] 后台线程开始 v2, 图片={image.size}")
         try:
             t0 = time.time()
-            results = self.translator.translate_fullscreen_v2(image, self.ocr_engine)
+            results = self.translator.translate_fullscreen(image)
             print(f"[全屏翻译] 返回: {len(results) if results else 0} 条, 耗时={time.time()-t0:.1f}s")
 
             from PyQt6.QtCore import QMetaObject, Q_ARG, Qt as QtCore
@@ -215,8 +225,34 @@ class InstantTranslateApp:
         self.config = load_config()
         self.translator.update_config(self.config)
 
+    def _register_hotkey(self):
+        """注册全局快捷键 Ctrl+Q → 全屏翻译"""
+        try:
+            import keyboard
+
+            def hotkey_callback():
+                """keyboard 回调在非 Qt 线程，通过 pyqtSignal 安全投递到主线程"""
+                print("[热键] Ctrl+Q 被按下！")
+                logger.info("热键 Ctrl+Q 触发")
+                self._hotkey_signal.triggered.emit()
+
+            keyboard.add_hotkey('ctrl+q', hotkey_callback)
+            print("[热键] ✅ Ctrl+Q → 全屏翻译（已注册）")
+            logger.info("全局快捷键 Ctrl+Q 已注册")
+        except ImportError:
+            logger.warning("未安装 keyboard 库，全局快捷键不可用")
+            print("[热键] ❌ 未安装 keyboard 库")
+        except Exception as e:
+            logger.warning(f"热键注册异常: {e}")
+            print(f"[热键] ❌ 注册失败: {e}")
+
     def _quit(self):
         """退出应用"""
+        try:
+            import keyboard
+            keyboard.remove_all_hotkeys()
+        except Exception:
+            pass
         self.translator.close()
         self.app.quit()
 
