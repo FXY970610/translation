@@ -1,0 +1,151 @@
+"""
+即时翻译 - 主程序入口
+悬浮球式即时翻译工具，支持截图翻译 + 大模型 API
+"""
+
+import sys
+import threading
+
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject
+from PyQt6.QtWidgets import QApplication
+from PyQt6.QtGui import QFont
+
+from .config import AppConfig, load_config, save_config
+from .translator import Translator, TranslationError
+from .floating_ball import FloatingBall
+from .screenshot import ScreenshotSelector
+from .result_window import ResultWindow
+from .settings_dialog import SettingsDialog
+
+
+class InstantTranslateApp:
+    """即时翻译应用主类"""
+
+    def __init__(self):
+        self.app = QApplication(sys.argv)
+        self.app.setQuitOnLastWindowClosed(False)
+
+        # 全局字体
+        font = QFont("Microsoft YaHei", 10)
+        self.app.setFont(font)
+
+        # 加载配置
+        self.config = load_config()
+
+        # 初始化翻译器
+        self.translator = Translator(self.config)
+
+        # 保存截图用的临时变量
+        self._last_screenshot = None
+
+        # 初始化 UI 组件
+        self._init_ui()
+
+    def _init_ui(self):
+        """初始化所有 UI 组件"""
+        # 翻译结果窗口
+        self.result_window = ResultWindow(on_retry=self._retry_translation)
+
+        # 悬浮球
+        self.floating_ball = FloatingBall(
+            on_screenshot=self._start_screenshot,
+            on_settings=self._open_settings,
+            on_quit=self._quit
+        )
+
+        # 截图选择器（延迟创建）
+        self.screenshot_selector = None
+
+        # 显示悬浮球
+        self.floating_ball.show()
+
+    def _start_screenshot(self):
+        """开始截图选择"""
+        self.screenshot_selector = ScreenshotSelector(
+            callback=self._on_screenshot_done
+        )
+        self.screenshot_selector.show_and_select()
+
+    def _on_screenshot_done(self, image):
+        """截图完成回调"""
+        import time
+        self._screenshot_time = time.time()
+        self._last_screenshot = image
+        self.floating_ball.show_after_screenshot()
+
+        # 显示加载状态
+        self.result_window.show_loading()
+
+        # 在后台线程执行翻译
+        thread = threading.Thread(target=self._do_translate, args=(image,), daemon=True)
+        thread.start()
+
+    def _do_translate(self, image):
+        """执行翻译（在后台线程中）"""
+        import time
+        from PyQt6.QtCore import QMetaObject, Q_ARG
+        t0 = time.time()
+        try:
+            result = self.translator.translate_image(image)
+            # 线程安全地投递到主线程更新 UI
+            QMetaObject.invokeMethod(
+                self.result_window, "show_translate_result",
+                Qt.ConnectionType.QueuedConnection,
+                Q_ARG(str, result)
+            )
+        except TranslationError as e:
+            QMetaObject.invokeMethod(
+                self.result_window, "show_translate_error",
+                Qt.ConnectionType.QueuedConnection,
+                Q_ARG(str, str(e))
+            )
+        except Exception as e:
+            QMetaObject.invokeMethod(
+                self.result_window, "show_translate_error",
+                Qt.ConnectionType.QueuedConnection,
+                Q_ARG(str, f"未知错误: {str(e)}")
+            )
+
+    def _retry_translation(self):
+        """重试翻译"""
+        if self._last_screenshot:
+            self.result_window.show_loading()
+            thread = threading.Thread(
+                target=self._do_translate,
+                args=(self._last_screenshot,),
+                daemon=True
+            )
+            thread.start()
+
+    def _open_settings(self):
+        """打开设置对话框"""
+        dialog = SettingsDialog(self.config, self.translator)
+        dialog.exec()
+
+        # 重新加载配置（用户可能保存了）
+        self.config = load_config()
+        self.translator.update_config(self.config)
+
+    def _quit(self):
+        """退出应用"""
+        self.translator.close()
+        self.app.quit()
+
+    def run(self):
+        """运行应用"""
+        return self.app.exec()
+
+
+def main():
+    """程序入口"""
+    # 高 DPI 支持
+    QApplication.setHighDpiScaleFactorRoundingPolicy(
+        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+    )
+
+    app = InstantTranslateApp()
+    sys.exit(app.run())
+
+
+if __name__ == "__main__":
+    main()

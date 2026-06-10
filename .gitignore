@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# 虚拟环境
+env/
+venv/
+ENV/
+
+# 构建输出
+build/
+dist/
+*.spec
+
+# IDE
+.vs/
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# 工具缓存
+.codebuddy/
+.workbuddy/
+
+# 日志
+*.log
+
+# Windows
+*.exe
+Thumbs.db
+desktop.ini
