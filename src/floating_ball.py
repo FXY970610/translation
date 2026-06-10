@@ -11,11 +11,12 @@ from PyQt6.QtWidgets import QWidget, QMenu, QSystemTrayIcon, QApplication
 class FloatingBall(QWidget):
     """悬浮球组件"""
 
-    def __init__(self, on_screenshot, on_settings, on_quit):
+    def __init__(self, on_screenshot, on_settings, on_quit, on_fullscreen=None):
         super().__init__()
         self.on_screenshot = on_screenshot
         self.on_settings = on_settings
         self.on_quit = on_quit
+        self.on_fullscreen = on_fullscreen
 
         self._ball_size = 52
         self._opacity = 0.85
@@ -83,6 +84,9 @@ class FloatingBall(QWidget):
 
         action_screenshot = menu.addAction("📸  截图翻译")
         action_screenshot.triggered.connect(self._on_click)
+        if self.on_fullscreen:
+            action_fullscreen = menu.addAction("🖥  全屏翻译")
+            action_fullscreen.triggered.connect(self._on_fullscreen)
         action_settings = menu.addAction("⚙️  设置")
         action_settings.triggered.connect(self.on_settings)
         menu.addSeparator()
@@ -158,9 +162,9 @@ class FloatingBall(QWidget):
         cy = self.height() / 2
         radius = self._ball_size / 2
 
-        # 呼吸效果
-        pulse = 0.03 * (1 + 0) * 0.5  # 简化呼吸
-        glow_radius = radius + 6 + pulse * 10
+        # 呼吸效果：使用正弦波产生周期性光晕变化
+        pulse = 0.08 * (1 + 0.5 * (1 + __import__('math').sin(self._pulse_phase)))  # 调大系数使呼吸更明显
+        glow_radius = radius + 6 + pulse * 15
 
         # 外圈光晕
         glow_color = QColor("#4FC3F7")
@@ -235,8 +239,17 @@ class FloatingBall(QWidget):
     def _on_click(self):
         """点击事件 - 开始截图"""
         self.hide()
-        # 延迟一小段时间再截图，避免截到悬浮球自身
-        QTimer.singleShot(200, self.on_screenshot)
+        # 立即处理窗口隐藏事件，确保悬浮球已从屏幕上消失
+        QApplication.processEvents()
+        # 短暂延迟确保窗口系统完成重绘，避免截到悬浮球残影
+        QTimer.singleShot(60, self.on_screenshot)
+
+    def _on_fullscreen(self):
+        """全屏翻译事件"""
+        if self.on_fullscreen:
+            self.hide()
+            QApplication.processEvents()
+            QTimer.singleShot(60, self.on_fullscreen)
 
     def contextMenuEvent(self, event):
         """右键菜单"""

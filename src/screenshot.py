@@ -3,30 +3,39 @@
 实现全屏半透明遮罩，鼠标拖拽选择区域
 """
 
-from PyQt6.QtCore import Qt, QRect, QPoint
-from PyQt6.QtGui import QScreen, QPainter, QColor, QPen, QFont, QCursor, QPixmap
+from PyQt6.QtCore import Qt, QRect, QPoint, QElapsedTimer
+from PyQt6.QtGui import QImage, QPainter, QColor, QPen, QFont, QCursor, QPixmap
 from PyQt6.QtWidgets import QWidget, QApplication
 
 from mss import mss
+
+# 拖拽选择帧率限制（帧间隔毫秒数，约 60fps）
+_MOVE_FRAME_INTERVAL_MS = 16
 
 
 class ScreenshotSelector(QWidget):
     """全屏截图选择器，用户拖拽选择区域后返回截图"""
 
-    def __init__(self, callback):
+    def __init__(self, callback, on_cancel=None):
         """
         Args:
             callback: 选择完成后的回调函数，参数为 PIL.Image
+            on_cancel: 取消截图时的回调函数（ESC 或关闭窗口）
         """
         super().__init__()
         self.callback = callback
+        self.on_cancel = on_cancel
         self.start_pos = None
         self.end_pos = None
         self.selecting = False
         self.screenshot_pixmap = None
+        self._dimmed_pixmap = None  # 预渲染的暗化背景，避免每帧重复计算
+        self._selection_completed = False  # 标记是否已完成有效选区
 
         self._setup_ui()
-        self._capture_screens()
+        # 帧率节流：记录上次绘制时间
+        self._last_move_paint = QElapsedTimer()
+        self._last_move_paint.start()
 
     def _setup_ui(self):
         """初始化界面"""
@@ -40,8 +49,7 @@ class ScreenshotSelector(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
     def _capture_screens(self):
-        """截取全屏截图"""
-        # 获取所有屏幕的组合区域
+        """截取全屏截图，并预渲染暗化背景"""
         screens = QApplication.screens()
         if not screens:
             return
@@ -51,9 +59,8 @@ class ScreenshotSelector(QWidget):
         for screen in screens[1:]:
             total_rect = total_rect.united(screen.geometry())
 
-        # 使用 mss 截取全屏
+        # 使用 mss 截取全屏，直接构造 QImage 避免 PIL/PNG 往返
         with mss() as sct:
-            # 获取所有显示器的联合区域
             monitor = {
                 "left": total_rect.x(),
                 "top": total_rect.y(),
@@ -61,16 +68,21 @@ class ScreenshotSelector(QWidget):
                 "height": total_rect.height()
             }
             sct_img = sct.grab(monitor)
-            # mss 返回的截图转为 QPixmap
-            from PIL import Image
-            import io
-            # sct_img.rgb 已经是 RGB 格式字节，直接创建 Image
-            img = Image.frombytes("RGB", sct_img.size, bytes(sct_img.rgb))
-            buf = io.BytesIO()
-            img.save(buf, format="PNG")
-            buf.seek(0)
-            self.screenshot_pixmap = QPixmap()
-            self.screenshot_pixmap.loadFromData(buf.read(), "PNG")
+            q_img = QImage(
+                bytes(sct_img.rgb),
+                sct_img.width,
+                sct_img.height,
+                sct_img.width * 3,
+                QImage.Format.Format_RGB888
+            )
+            self.screenshot_pixmap = QPixmap.fromImage(q_img)
+
+        # 预渲染暗化背景：原图 + 半透明黑色遮罩合成一次，拖拽时直接绘制
+        self._dimmed_pixmap = QPixmap(self.screenshot_pixmap.size())
+        dim_painter = QPainter(self._dimmed_pixmap)
+        dim_painter.drawPixmap(0, 0, self.screenshot_pixmap)
+        dim_painter.fillRect(self._dimmed_pixmap.rect(), QColor(0, 0, 0, 140))
+        dim_painter.end()
 
         # 设置窗口大小覆盖所有屏幕
         self.setGeometry(total_rect)
@@ -83,30 +95,26 @@ class ScreenshotSelector(QWidget):
         self.activateWindow()
 
     def paintEvent(self, event):
-        """绘制遮罩和选区"""
-        if not self.screenshot_pixmap:
+        """绘制遮罩和选区（使用预渲染暗化背景，每帧只需一张全屏贴图）"""
+        if not self._dimmed_pixmap:
             return
 
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        # 绘制截图背景
-        painter.drawPixmap(0, 0, self.screenshot_pixmap)
+        # 直接绘制预渲染的暗化背景（原图 + 遮罩已合成）
+        painter.drawPixmap(0, 0, self._dimmed_pixmap)
 
-        # 绘制半透明遮罩
-        overlay = QColor(0, 0, 0, 140)
-        painter.fillRect(self.rect(), overlay)
-
-        # 如果有选区，绘制选区
+        # 如果有选区，在暗化背景上"挖洞"显示原始截图
         if self.start_pos and self.end_pos:
             selection = QRect(self.start_pos, self.end_pos).normalized()
 
-            # 选区内显示原始截图（无遮罩）
+            # 选区内显示原始截图（CompositionMode_Source 直接用源像素替换）
             painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
             painter.drawPixmap(selection, self.screenshot_pixmap, selection)
             painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
 
-            # 选区边框
+            # 选区虚线边框
             pen = QPen(QColor("#4FC3F7"), 2, Qt.PenStyle.DashLine)
             painter.setPen(pen)
             painter.drawRect(selection)
@@ -135,10 +143,13 @@ class ScreenshotSelector(QWidget):
             self.update()
 
     def mouseMoveEvent(self, event):
-        """鼠标移动，更新选区"""
+        """鼠标移动，更新选区（帧率节流至 ~60fps，避免无效重绘）"""
         if self.selecting:
             self.end_pos = event.pos()
-            self.update()
+            # 节流：距上次绘制不足 16ms 则跳过本次 update
+            if self._last_move_paint.hasExpired(_MOVE_FRAME_INTERVAL_MS):
+                self._last_move_paint.restart()
+                self.update()
 
     def mouseReleaseEvent(self, event):
         """鼠标释放，完成选择"""
@@ -160,22 +171,25 @@ class ScreenshotSelector(QWidget):
             self.close()
             return
 
-        # 从截图中裁剪选中区域
+        # 从截图中裁剪选中区域，避免 PNG 编解码开销
         from PIL import Image
-        import io
-
-        from PyQt6.QtCore import QBuffer, QByteArray
 
         cropped = self.screenshot_pixmap.copy(selection)
-        byte_array = QByteArray()
-        buf = QBuffer(byte_array)
-        buf.open(QBuffer.OpenModeFlag.WriteOnly)
-        cropped.save(buf, "PNG")
-        buf.close()
-        img = Image.open(io.BytesIO(bytes(byte_array)))
+        # QImage → PIL Image 直接转换，跳过 PNG 往返
+        qimg = cropped.toImage().convertToFormat(QImage.Format.Format_RGB888)
+        ptr = qimg.bits()
+        ptr.setsize(qimg.sizeInBytes())
+        img = Image.frombytes("RGB", (qimg.width(), qimg.height()), bytes(ptr))
 
+        self._selection_completed = True
         self.close()
-        self.callback(img)
+        self.callback(img, selection)  # 同时传图片和选区矩形
+
+    def closeEvent(self, event):
+        """窗口关闭时，如果未完成有效选区，触发取消回调"""
+        if not self._selection_completed and self.on_cancel:
+            self.on_cancel()
+        super().closeEvent(event)
 
     def keyPressEvent(self, event):
         """按 ESC 取消"""

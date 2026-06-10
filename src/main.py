@@ -5,8 +5,10 @@
 
 import sys
 import threading
+import logging
+import time
 
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import QApplication
 from PyQt6.QtGui import QFont
 
@@ -16,6 +18,10 @@ from .floating_ball import FloatingBall
 from .screenshot import ScreenshotSelector
 from .result_window import ResultWindow
 from .settings_dialog import SettingsDialog
+from .overlay_window import OverlayWindow
+from .ocr_engine import OCREngine
+
+logger = logging.getLogger(__name__)
 
 
 class InstantTranslateApp:
@@ -35,6 +41,9 @@ class InstantTranslateApp:
         # 初始化翻译器
         self.translator = Translator(self.config)
 
+        # 初始化 OCR 引擎
+        self.ocr_engine = OCREngine()
+
         # 保存截图用的临时变量
         self._last_screenshot = None
 
@@ -50,11 +59,15 @@ class InstantTranslateApp:
         self.floating_ball = FloatingBall(
             on_screenshot=self._start_screenshot,
             on_settings=self._open_settings,
-            on_quit=self._quit
+            on_quit=self._quit,
+            on_fullscreen=self._start_fullscreen_translate
         )
 
         # 截图选择器（延迟创建）
         self.screenshot_selector = None
+
+        # 全屏翻译覆盖层（延迟创建）
+        self.overlay_window = None
 
         # 显示悬浮球
         self.floating_ball.show()
@@ -62,12 +75,13 @@ class InstantTranslateApp:
     def _start_screenshot(self):
         """开始截图选择"""
         self.screenshot_selector = ScreenshotSelector(
-            callback=self._on_screenshot_done
+            callback=self._on_screenshot_done,
+            on_cancel=lambda: self.floating_ball.show_after_screenshot()
         )
         self.screenshot_selector.show_and_select()
 
-    def _on_screenshot_done(self, image):
-        """截图完成回调"""
+    def _on_screenshot_done(self, image, selection_rect=None):
+        """截图完成回调（selection_rect 是全屏翻译模式传入的选区）"""
         import time
         self._screenshot_time = time.time()
         self._last_screenshot = image
@@ -104,6 +118,81 @@ class InstantTranslateApp:
                 self.result_window, "show_translate_error",
                 Qt.ConnectionType.QueuedConnection,
                 Q_ARG(str, f"未知错误: {str(e)}")
+            )
+
+    def _start_fullscreen_translate(self):
+        """开始区域翻译 — 用户拖拽选择区域，只翻译该区域"""
+        print("[全屏翻译] 请拖拽选择要翻译的区域...")
+        logger.info("区域翻译：等待用户选择区域")
+
+        # 隐藏悬浮球
+        self.floating_ball.hide()
+        QApplication.processEvents()
+
+        # 使用 ScreenshotSelector 让用户选择区域
+        self.screenshot_selector = ScreenshotSelector(
+            callback=self._on_region_selected,
+            on_cancel=lambda: (
+                print("[全屏翻译] 取消选区"),
+                self.floating_ball.show_after_screenshot()
+            )
+        )
+        self.screenshot_selector.show_and_select()
+
+    def _on_region_selected(self, image, selection_rect):
+        """用户选择区域完成 → OCR + 翻译 + 原地渲染"""
+        print(f"[全屏翻译] 选区完成: {selection_rect.width()}x{selection_rect.height()}, 图片={image.size}")
+
+        # 创建遮罩层——仅覆盖选区
+        self.overlay_window = OverlayWindow()
+        self.overlay_window.setGeometry(selection_rect)
+        self.overlay_window.show_loading()
+
+        # 恢复悬浮球
+        self.floating_ball.show_after_screenshot()
+
+        # 后台线程翻译
+        thread = threading.Thread(
+            target=self._do_region_translate, args=(image,), daemon=True
+        )
+        thread.start()
+
+    def _do_region_translate(self, image):
+        """后台执行区域翻译"""
+        print(f"[全屏翻译] 后台线程开始 v2, 图片={image.size}")
+        try:
+            t0 = time.time()
+            results = self.translator.translate_fullscreen_v2(image, self.ocr_engine)
+            print(f"[全屏翻译] 返回: {len(results) if results else 0} 条, 耗时={time.time()-t0:.1f}s")
+
+            from PyQt6.QtCore import QMetaObject, Q_ARG, Qt as QtCore
+            if results:
+                QMetaObject.invokeMethod(
+                    self.overlay_window, "show_translations",
+                    QtCore.ConnectionType.QueuedConnection,
+                    Q_ARG(list, results)
+                )
+            else:
+                QMetaObject.invokeMethod(
+                    self.overlay_window, "show_error",
+                    QtCore.ConnectionType.QueuedConnection,
+                    Q_ARG(str, "未检测到需要翻译的文字")
+                )
+        except TranslationError as e:
+            print(f"[全屏翻译] TranslationError: {e}")
+            from PyQt6.QtCore import QMetaObject, Q_ARG, Qt as QtCore
+            QMetaObject.invokeMethod(
+                self.overlay_window, "show_error",
+                QtCore.ConnectionType.QueuedConnection,
+                Q_ARG(str, str(e))
+            )
+        except Exception as e:
+            print(f"[全屏翻译] 异常 [{type(e).__name__}]: {e}")
+            from PyQt6.QtCore import QMetaObject, Q_ARG, Qt as QtCore
+            QMetaObject.invokeMethod(
+                self.overlay_window, "show_error",
+                QtCore.ConnectionType.QueuedConnection,
+                Q_ARG(str, f"翻译出错: {str(e)}")
             )
 
     def _retry_translation(self):

@@ -43,7 +43,7 @@ class SettingsDialog(QDialog):
                 background: #313244;
                 color: #cdd6f4;
                 border: 1px solid #45475a;
-                border-radius: 6px;
+                border-radius: 6px;y
                 padding: 8px 12px;
                 font-size: 13px;
                 font-family: "Microsoft YaHei";
